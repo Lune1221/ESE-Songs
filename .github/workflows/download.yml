@@ -1,0 +1,52 @@
+
+name: Download ESE Namco Original
+
+on:
+  workflow_dispatch:
+
+jobs:
+  download:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Install Git LFS
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git-lfs zip
+          git lfs install
+
+      - name: Clone ESE
+        env:
+          GIT_LFS_SKIP_SMUDGE: "1"
+        run: |
+          git clone --depth 1 --filter=blob:none --sparse \
+            https://ese.tjadataba.se/ESE/ESE.git ESE
+
+      - name: Checkout Namco Original
+        env:
+          GIT_LFS_SKIP_SMUDGE: "1"
+        run: |
+          cd ESE
+          git sparse-checkout set "09 Namco Original"
+
+      - name: Download LFS audio
+        run: |
+          cd ESE
+          git lfs pull --include="09 Namco Original/**"
+
+      - name: Check size
+        run: |
+          du -sh "ESE/09 Namco Original"
+          find "ESE/09 Namco Original" -type f | wc -l
+
+      - name: Create ZIP
+        run: |
+          cd ESE
+          zip -qr ../Namco-Original.zip "09 Namco Original"
+
+      - name: Upload ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: Namco-Original
+          path: Namco-Original.zip
+          retention-days: 7
