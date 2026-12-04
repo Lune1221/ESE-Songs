@@ -28,7 +28,7 @@ jobs:
       CATEGORY: "09 Namco Original"
       STATE_FILE: .github/ese-namco-seen-folders.txt
       RELEASE_TAG: namco-new-songs
-      ESE_DIR: ${{ runner.temp }}/ese-source
+      ESE_DIR: /tmp/ese-source
 
     steps:
       # 1. 自分のリポジトリを取得
