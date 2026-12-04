@@ -138,7 +138,7 @@ jobs:
           done
 
           git -C "$ESE_DIR" sparse-checkout add \
-            --cone "${PATHS[@]}"
+          "${PATHS[@]}"
 
       # 6. Releaseを準備
       - name: Prepare GitHub Release
