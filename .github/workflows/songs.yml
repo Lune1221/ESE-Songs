@@ -1,0 +1,304 @@
+
+name: ESE Multi-Genre New Songs
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      download_existing:
+        description: "初回に現在の全曲を取得する"
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ese-multi-genre
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+
+    env:
+      ESE_URL: https://ese.tjadataba.se/ESE/ESE.git
+      ESE_BRANCH: master
+      ESE_DIR: /tmp/ese-source
+      STATE_FILE: .github/ese-seen-8genres.txt
+      RELEASE_TAG: ese-multi-genre
+      DOWNLOAD_EXISTING: ${{ github.event_name == 'workflow_dispatch' && inputs.download_existing || false }}
+
+    steps:
+      - name: Checkout own repository
+        uses: actions/checkout@v4
+
+      - name: Install Git LFS and ZIP
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y git-lfs zip
+          git lfs install
+
+      - name: Clone ESE
+        env:
+          GIT_LFS_SKIP_SMUDGE: "1"
+        run: |
+          set -euo pipefail
+
+          git -c protocol.version=2 clone \
+            --depth 1 \
+            --filter=blob:none \
+            --sparse \
+            --branch "$ESE_BRANCH" \
+            "$ESE_URL" \
+            "$ESE_DIR"
+
+          git -C "$ESE_DIR" lfs install --local
+
+          git -C "$ESE_DIR" sparse-checkout set \
+            "01 Pop" \
+            "02 Anime" \
+            "03 Vocaloid" \
+            "04 Children and Folk" \
+            "05 Variety" \
+            "06 Classical" \
+            "07 Game Music" \
+            "09 Namco Original"
+
+          echo "ESE_SOURCE_SHA=$(git -C "$ESE_DIR" rev-parse HEAD)" \
+            >> "$GITHUB_ENV"
+
+      - name: Detect new song folders
+        id: detect
+        run: |
+          set -euo pipefail
+
+          python - <<'PY'
+          import os
+          from pathlib import Path
+
+          categories = [
+              "01 Pop",
+              "02 Anime",
+              "03 Vocaloid",
+              "04 Children and Folk",
+              "05 Variety",
+              "06 Classical",
+              "07 Game Music",
+              "09 Namco Original",
+          ]
+
+          root = Path(os.environ["ESE_DIR"])
+          state = Path(os.environ["STATE_FILE"])
+          current_file = Path("/tmp/ese-current.txt")
+          new_file = Path("/tmp/ese-new.txt")
+
+          current = []
+
+          for category in categories:
+              folder = root / category
+
+              if not folder.is_dir():
+                  raise SystemExit(
+                      f"Category directory not found: {category}"
+                  )
+
+              for item in sorted(folder.iterdir()):
+                  if item.is_dir():
+                      current.append((category, item.name))
+
+          current.sort()
+
+          current_file.write_text(
+              "".join(f"{c}\t{s}\n" for c, s in current),
+              encoding="utf-8"
+          )
+
+          download_all = (
+              os.environ.get("DOWNLOAD_EXISTING", "").lower() == "true"
+          )
+
+          if download_all:
+              new_songs = current
+              print("Full initial download selected.")
+          elif state.exists():
+              previous = set(
+                  tuple(line.split("\t", 1))
+                  for line in state.read_text(
+                      encoding="utf-8"
+                  ).splitlines()
+                  if "\t" in line
+              )
+              new_songs = [
+                  item for item in current
+                  if item not in previous
+              ]
+          else:
+              new_songs = []
+              print("No tracking file: recording baseline only.")
+
+          new_file.write_text(
+              "".join(f"{c}\t{s}\n" for c, s in new_songs),
+              encoding="utf-8"
+          )
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"count={len(new_songs)}\n")
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write("## ESE 8ジャンル更新\n")
+              f.write(f"- 現在の曲フォルダ数: {len(current)}\n")
+              f.write(f"- 今回の取得対象: {len(new_songs)}\n")
+
+          print(f"Current folders: {len(current)}")
+          print(f"New folders: {len(new_songs)}")
+          PY
+
+      - name: Prepare GitHub Release
+        if: steps.detect.outputs.count != '0'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          if ! gh release view "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+
+            gh release create "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "ESE Multi-Genre Songs" \
+              --notes "ESE songs from categories 01-07 and 09."
+          fi
+
+      - name: Download LFS files and upload ZIPs
+        if: steps.detect.outputs.count != '0'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GIT_LFS_SKIP_SMUDGE: "1"
+        run: |
+          set -euo pipefail
+
+          while IFS=$'\t' read -r CATEGORY SONG || \
+            [ -n "${CATEGORY:-}${SONG:-}" ]; do
+
+            [ -n "${CATEGORY:-}" ] || continue
+            [ -n "${SONG:-}" ] || continue
+
+            REL_PATH="$CATEGORY/$SONG"
+            SONG_DIR="$ESE_DIR/$REL_PATH"
+
+            echo "Processing: $REL_PATH"
+
+            # 対象曲のLFS実データを取得
+            git -C "$ESE_DIR" lfs pull \
+              --include="$REL_PATH/**" \
+              origin
+
+            # LFSポインタが残っていないか検査
+            python - "$SONG_DIR" <<'PY'
+          import sys
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+          prefix = b"version https://git-lfs.github.com/spec/v1"
+
+          if not root.is_dir():
+              raise SystemExit(f"Song folder missing: {root}")
+
+          for path in root.rglob("*"):
+              if not path.is_file():
+                  continue
+
+              with path.open("rb") as f:
+                  header = f.read(128)
+
+              if header.startswith(prefix):
+                  raise SystemExit(
+                      f"LFS pointer remains: {path}"
+                  )
+          PY
+
+            # ジャンル名と曲名からZIP名を生成
+            SAFE_NAME=$(python - "$CATEGORY" "$SONG" <<'PY'
+          import re
+          import sys
+          import hashlib
+
+          category, song = sys.argv[1], sys.argv[2]
+          raw = category + "/" + song
+
+          slug = re.sub(
+              r"[^A-Za-z0-9._-]+", "-", song
+          ).strip("-")[:65] or "song"
+
+          digest = hashlib.sha256(
+              raw.encode("utf-8")
+          ).hexdigest()[:12]
+
+          category_id = category[:2]
+
+          print(f"ESE-{category_id}-{slug}-{digest}.zip")
+          PY
+          )
+
+            ZIP_PATH="/tmp/$SAFE_NAME"
+
+            # ジャンル名を含むフォルダ構成でZIP化
+            cd "$ESE_DIR"
+            zip -qr "$ZIP_PATH" "$REL_PATH"
+
+            # ZIPの整合性確認
+            zip -T "$ZIP_PATH"
+
+            # GitHub Releaseの1ファイル上限に余裕を持たせる
+            SIZE=$(stat -c '%s' "$ZIP_PATH")
+
+            if (( SIZE >= 1900000000 )); then
+              echo "::error::ZIP is too large: $REL_PATH"
+              exit 1
+            fi
+
+            # Releaseへ追加
+            gh release upload "$RELEASE_TAG" "$ZIP_PATH" \
+              --repo "$GITHUB_REPOSITORY" \
+              --clobber
+
+            echo "Uploaded: $SAFE_NAME"
+
+            rm -f "$ZIP_PATH"
+
+            # 作業ツリーをLFSポインタ状態に戻す
+            git -C "$ESE_DIR" checkout -- "$REL_PATH"
+
+            # 次の曲のためにLFSキャッシュを解放
+            rm -rf "$ESE_DIR/.git/lfs/objects"
+            rm -rf "$ESE_DIR/.git/lfs/incomplete"
+
+            mkdir -p "$ESE_DIR/.git/lfs/objects"
+            mkdir -p "$ESE_DIR/.git/lfs/incomplete"
+
+          done < /tmp/ese-new.txt
+
+      - name: Save tracking list
+        if: success()
+        run: |
+          set -euo pipefail
+
+          mkdir -p "$(dirname "$STATE_FILE")"
+          cp /tmp/ese-current.txt "$STATE_FILE"
+
+          git add "$STATE_FILE"
+
+          if ! git diff --cached --quiet; then
+            git config user.name "github-actions[bot]"
+            git config user.email \
+              "41898282+github-actions[bot]@users.noreply.github.com"
+
+            git commit -m "Update ESE 8 genre tracking list"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          else
+            echo "Tracking list unchanged."
+          fi
