@@ -1,10 +1,10 @@
+sync-genre.ymlを消して全部これに則らせたら良いんじゃないんですかね
 
 name: ESE Namco Original - New Songs
 
 on:
   schedule:
     - cron: "0 */6 * * *"
-
   workflow_dispatch:
     inputs:
       download_existing:
@@ -28,8 +28,8 @@ jobs:
       ESE_URL: https://ese.tjadataba.se/ESE/ESE.git
       ESE_BRANCH: master
       CATEGORY: "09 Namco Original"
-      GENRE_ID: NamcoOriginal
-      STATE_FILE: .github/ese-seen-folders.txt
+      STATE_FILE: .github/ese-namco-seen-folders.txt
+      RELEASE_TAG: namco-new-songs
       ESE_DIR: /tmp/ese-source
 
     steps:
@@ -37,23 +37,18 @@ jobs:
       - name: Checkout own repository
         uses: actions/checkout@v4
 
-      # 2. Git LFSとZIPを準備
+      # 2. ツールの準備
       - name: Install Git LFS and ZIP
         run: |
-          set -euo pipefail
-
           sudo apt-get update
           sudo apt-get install -y git-lfs zip
-
           git lfs install
-
       # 3. ESEを部分Clone
       - name: Clone ESE
         env:
           GIT_LFS_SKIP_SMUDGE: "1"
         run: |
           set -euo pipefail
-
           git -c protocol.version=2 clone \
             --depth 1 \
             --filter=blob:none \
@@ -61,365 +56,164 @@ jobs:
             --branch "$ESE_BRANCH" \
             "$ESE_URL" \
             "$ESE_DIR"
-
           git -C "$ESE_DIR" lfs install --local
-
-          # 対象ジャンルだけをチェックアウト
-          git -C "$ESE_DIR" sparse-checkout set "$CATEGORY"
-
-          echo "ESE source commit:"
-          git -C "$ESE_DIR" rev-parse HEAD
-
+          git -C "$ESE_DIR" sparse-checkout set \
+            --cone "$CATEGORY"
+          echo "ESE_SOURCE_SHA=$(git -C "$ESE_DIR" rev-parse HEAD)" \
+            >> "$GITHUB_ENV"
       # 4. 新曲フォルダを検出
       - name: Detect new song folders
         id: detect
         env:
-          DOWNLOAD_EXISTING: ${{ inputs.download_existing || false }}
+          DOWNLOAD_EXISTING: ${{ inputs.download_existing }}
         run: |
           set -euo pipefail
-
           git -C "$ESE_DIR" ls-tree \
             -d --name-only "HEAD:$CATEGORY" \
             > "$RUNNER_TEMP/current.txt"
-
           python - <<'PY'
           import os
           from pathlib import Path
-
           current_file = Path(os.environ["RUNNER_TEMP"]) / "current.txt"
-
           current = sorted(
-              x for x in current_file.read_text(
-                  encoding="utf-8"
-              ).splitlines() if x
+              current_file.read_text(encoding="utf-8").splitlines()
           )
-
           state = Path(os.environ["STATE_FILE"])
-
           download_all = (
-              os.environ.get("DOWNLOAD_EXISTING", "").lower()
-              == "true"
+              os.environ.get("DOWNLOAD_EXISTING", "").lower() == "true"
           )
-
           if download_all:
               new_songs = current
-              print("Full download selected.")
-
+              print("Initial full download selected.")
           elif state.exists():
               previous = set(
-                  state.read_text(
-                      encoding="utf-8"
-                  ).splitlines()
+                  state.read_text(encoding="utf-8").splitlines()
               )
-
-              new_songs = [
-                  song for song in current
-                  if song not in previous
-              ]
-
-              print("Using saved tracking list.")
-
+              new_songs = [x for x in current if x not in previous]
           else:
               new_songs = []
               print("First run: recording baseline only.")
-
           output = Path(os.environ["RUNNER_TEMP"]) / "new-songs.txt"
-
           output.write_text(
-              "".join(song + "\n" for song in new_songs),
+              "".join(x + "\n" for x in new_songs),
               encoding="utf-8"
           )
-
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
               f.write(f"count={len(new_songs)}\n")
-
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
               f.write("## ESE Namco Original\n")
               f.write(f"- 現在の曲フォルダ数: {len(current)}\n")
               f.write(f"- 今回の取得対象: {len(new_songs)}\n")
-
-          print(f"Current songs: {len(current)}")
-          print(f"New songs: {len(new_songs)}")
+          print("New songs:", new_songs)
           PY
-
-      # 5. 月別Releaseを準備
-      - name: Prepare monthly Release
+      # 5. 新曲だけをチェックアウト
+      - name: Checkout new song folders
+        if: steps.detect.outputs.count != '0'
+        env:
+          GIT_LFS_SKIP_SMUDGE: "1"
+        run: |
+          set -euo pipefail
+          mapfile -t SONGS < "$RUNNER_TEMP/new-songs.txt"
+          PATHS=()
+          for SONG in "${SONGS[@]}"; do
+            PATHS+=("$CATEGORY/$SONG")
+          done
+          git -C "$ESE_DIR" sparse-checkout add \
+          "${PATHS[@]}"
+      # 6. Releaseを準備
+      - name: Prepare GitHub Release
         if: steps.detect.outputs.count != '0'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          set -euo pipefail
-
-          MONTH=$(date -u +%Y-%m)
-          RELEASE_TAG="ese-${GENRE_ID}-${MONTH}"
-
-          echo "RELEASE_TAG=$RELEASE_TAG" >> "$GITHUB_ENV"
-
           if ! gh release view "$RELEASE_TAG" \
             --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-
             gh release create "$RELEASE_TAG" \
               --repo "$GITHUB_REPOSITORY" \
-              --title "ESE ${CATEGORY} ${MONTH}" \
-              --notes "ESE songs: ${CATEGORY}"
+              --title "ESE Namco Original - New Songs" \
+              --notes "New Namco Original songs from ESE."
           fi
-
-          echo "Release: $RELEASE_TAG"
-
-      # 6. 1曲ずつLFS取得・ZIP作成
-      - name: Download and upload ZIP batches
+      # 7. 新曲ごとにLFSを取得してZIPを作成
+      - name: Download and upload new songs
         if: steps.detect.outputs.count != '0'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GIT_LFS_SKIP_SMUDGE: "1"
-          GIT_LFS_FORCE_PROGRESS: "1"
-          GIT_LFS_PROGRESS: /tmp/git-lfs-progress.log
-          GIT_ATTR_SOURCE: HEAD
         run: |
           set -euo pipefail
-
-          git -C "$ESE_DIR" config lfs.concurrenttransfers 8
-
-          # ZIPの分割設定
-          MAX_SONGS=20
-          MAX_BYTES=1500000000
-
-          BATCH_COUNT=0
-          BATCH_BYTES=0
-          BATCH_INDEX=1
-
-          ZIP_PATH="$RUNNER_TEMP/${GENRE_ID}-${GITHUB_RUN_ID}-part$(printf '%03d' "$BATCH_INDEX").zip"
-
-          upload_batch() {
-            if (( BATCH_COUNT == 0 )); then
-              return
-            fi
-
-            echo "----------------------------------------"
-            echo "Checking ZIP: $ZIP_PATH"
-
-            zip -T "$ZIP_PATH"
-
-            SIZE=$(stat -c '%s' "$ZIP_PATH")
-
-            if (( SIZE >= 1800000000 )); then
-              echo "::error::ZIP exceeds safe size limit: $SIZE bytes"
-              exit 1
-            fi
-
-            echo "ZIP size: $SIZE bytes"
-            echo "Uploading ZIP..."
-
-            gh release upload "$RELEASE_TAG" "$ZIP_PATH" \
-              --repo "$GITHUB_REPOSITORY" \
-              --clobber
-
-            echo "Upload completed."
-
-            rm -f "$ZIP_PATH"
-
-            BATCH_INDEX=$((BATCH_INDEX + 1))
-            BATCH_COUNT=0
-            BATCH_BYTES=0
-
-            ZIP_PATH="$RUNNER_TEMP/${GENRE_ID}-${GITHUB_RUN_ID}-part$(printf '%03d' "$BATCH_INDEX").zip"
-          }
-
-          mapfile -t SONGS < "$RUNNER_TEMP/new-songs.txt"
-
-          TOTAL=${#SONGS[@]}
-
-          echo "Total songs to process: $TOTAL"
-
-          for ((INDEX=0; INDEX<TOTAL; INDEX++)); do
-
-            SONG="${SONGS[$INDEX]}"
-
-            if [[ -z "$SONG" ]]; then
-              continue
-            fi
-
-            if [[ "$SONG" == *","* ]]; then
-              echo "::error::Song folder name contains a comma: $SONG"
-              exit 1
-            fi
-
-            REL_PATH="$CATEGORY/$SONG"
-            SONG_DIR="$ESE_DIR/$REL_PATH"
-
-            echo ""
-            echo "========================================"
-            echo "Song $((INDEX + 1)) / $TOTAL"
-            echo "Processing: $REL_PATH"
-            echo "========================================"
-
-            if [[ ! -d "$SONG_DIR" ]]; then
-              echo "::error::Song folder not found: $SONG_DIR"
-              exit 1
-            fi
-
-            # --------------------------------
-            # LFS取得
-            # --------------------------------
-
-            echo "Starting Git LFS download..."
-            date -u
-
-            : > "$GIT_LFS_PROGRESS"
-
-            tail -n 0 -F "$GIT_LFS_PROGRESS" &
-            TAIL_PID=$!
-
-            PULL_START=$(date +%s)
-
-            set +e
-
+          cd "$ESE_DIR/$CATEGORY"
+          while IFS= read -r SONG || [ -n "$SONG" ]; do
+            [ -n "$SONG" ] || continue
+            SONG_DIR="$ESE_DIR/$CATEGORY/$SONG"
+            echo "Processing: $SONG"
+            # 対象曲のLFS実データだけを取得
             git -C "$ESE_DIR" lfs pull \
-              --include="$REL_PATH/**" \
+              --include="$CATEGORY/$SONG/**" \
               --exclude="" \
               origin
-
-            PULL_STATUS=$?
-
-            set -e
-
-            kill "$TAIL_PID" 2>/dev/null || true
-            wait "$TAIL_PID" 2>/dev/null || true
-
-            PULL_END=$(date +%s)
-
-            if (( PULL_STATUS != 0 )); then
-              echo "::error::Git LFS download failed: $REL_PATH"
-              exit "$PULL_STATUS"
-            fi
-
-            echo "LFS download completed: $REL_PATH"
-            echo "LFS time: $((PULL_END - PULL_START)) seconds"
-
-            # --------------------------------
-            # LFSポインタの残存確認
-            # --------------------------------
-
+            # LFSポインタが残っていないか検査
             python - "$SONG_DIR" <<'PY'
           import sys
           from pathlib import Path
-
           root = Path(sys.argv[1])
           prefix = b"version https://git-lfs.github.com/spec/v1"
-
-          for path in root.rglob("*"):
-              if not path.is_file():
+          for p in root.rglob("*"):
+              if not p.is_file():
                   continue
-
-              with path.open("rb") as f:
+              with p.open("rb") as f:
                   header = f.read(128)
-
               if header.startswith(prefix):
                   raise SystemExit(
-                      f"LFS pointer remains: {path}"
+                      f"ERROR: LFS pointer remains: {p}"
                   )
           PY
-
-            # --------------------------------
-            # 曲のサイズ確認
-            # --------------------------------
-
-            SONG_BYTES=$(du -sb "$SONG_DIR" | cut -f1)
-
-            echo "Song size: $SONG_BYTES bytes"
-
-            if (( SONG_BYTES > MAX_BYTES )); then
-              echo "::error::Single song exceeds batch size limit."
+            # ZIP名を安全に生成
+            SAFE_NAME=$(python - "$SONG" <<'PY'
+          import re
+          import sys
+          import hashlib
+          name = sys.argv[1]
+          slug = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-")
+          slug = slug[:70] or "song"
+          digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:10]
+          print(f"Namco-{slug}-{digest}.zip")
+          PY
+          )
+            ZIP_PATH="$RUNNER_TEMP/$SAFE_NAME"
+            # ZIP内には曲フォルダをそのまま収録
+            zip -0 -qr "$ZIP_PATH" "$SONG"
+            # ZIPの検査
+            zip -T "$ZIP_PATH"
+            SIZE=$(stat -c '%s' "$ZIP_PATH")
+            if (( SIZE >= 1900000000 )); then
+              echo "::error::ZIP is too large: $SONG"
               exit 1
             fi
-
-            # ZIPの上限を超える前に現在のZIPをアップロード
-            if (( BATCH_COUNT > 0 )) && \
-               (( BATCH_COUNT >= MAX_SONGS || BATCH_BYTES + SONG_BYTES > MAX_BYTES )); then
-
-              upload_batch
-            fi
-
-            # --------------------------------
-            # ZIP作成（無圧縮）
-            # --------------------------------
-
-            echo "Creating ZIP..."
-
-            ZIP_START=$(date +%s)
-
-            (
-              cd "$ESE_DIR"
-              zip -0 -qr "$ZIP_PATH" "$REL_PATH"
-            )
-
-            ZIP_END=$(date +%s)
-
-            echo "ZIP completed: $REL_PATH"
-            echo "ZIP time: $((ZIP_END - ZIP_START)) seconds"
-
-            BATCH_COUNT=$((BATCH_COUNT + 1))
-            BATCH_BYTES=$((BATCH_BYTES + SONG_BYTES))
-
-            echo "Current ZIP batch: $BATCH_COUNT songs"
-            echo "Current uncompressed size: $BATCH_BYTES bytes"
-
-            # --------------------------------
-            # 作業ツリーをLFSポインタに戻す
-            # LFSキャッシュは維持
-            # --------------------------------
-
-            git -C "$ESE_DIR" checkout -- "$REL_PATH"
-
-            echo "Working tree restored. LFS cache retained."
-
-          done
-
-          # 最後に残ったZIPをアップロード
-          upload_batch
-
-          echo ""
-          echo "All songs processed successfully."
-
-      # 7. 全曲の処理成功後に一覧を保存
+            # 既存ファイルがあれば置き換える
+            gh release upload "$RELEASE_TAG" "$ZIP_PATH" \
+              --repo "$GITHUB_REPOSITORY" \
+              --clobber
+            echo "Uploaded: $SAFE_NAME"
+            rm -f "$ZIP_PATH"
+            # 次の曲のために作業用LFSデータを解放
+            rm -rf "$ESE_DIR/.git/lfs/objects"
+            rm -rf "$ESE_DIR/.git/lfs/incomplete"
+            mkdir -p "$ESE_DIR/.git/lfs/objects"
+            mkdir -p "$ESE_DIR/.git/lfs/incomplete"
+          done < "$RUNNER_TEMP/new-songs.txt"
+      # 8. 全曲の処理が成功した後に一覧を保存
       - name: Save tracking list
         if: success()
         run: |
           set -euo pipefail
-
           mkdir -p "$(dirname "$STATE_FILE")"
-
           cp "$RUNNER_TEMP/current.txt" "$STATE_FILE"
-
           git add "$STATE_FILE"
-
           if ! git diff --cached --quiet; then
             git config user.name "github-actions[bot]"
             git config user.email \
               "41898282+github-actions[bot]@users.noreply.github.com"
-
             git commit -m "Update Namco Original tracking list"
-
-            PUSHED=false
-
-            for attempt in 1 2 3 4 5; do
-              git fetch origin "$GITHUB_REF_NAME"
-
-              git rebase "origin/$GITHUB_REF_NAME"
-
-              if git push origin "HEAD:${GITHUB_REF_NAME}"; then
-                PUSHED=true
-                break
-              fi
-
-              echo "Push retry: $attempt"
-              sleep 5
-            done
-
-            if [ "$PUSHED" != "true" ]; then
-              echo "::error::Could not push tracking list"
-              exit 1
-            fi
+            git push origin "HEAD:${GITHUB_REF_NAME}"
           else
-            echo "Tracking list unchanged."
+            echo "No tracking changes."
           fi
