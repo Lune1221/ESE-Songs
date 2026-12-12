@@ -180,16 +180,15 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GIT_LFS_SKIP_SMUDGE: "1"
+          GIT_LFS_FORCE_PROGRESS: "1"
+          GIT_LFS_PROGRESS: /tmp/git-lfs-progress.log
         run: |
           set -euo pipefail
 
-          # Git LFS parallel transfer settings
           git -C "$ESE_DIR" config lfs.concurrenttransfers 8
 
-          # Download 5 songs per LFS request
           LFS_BATCH_SIZE=5
 
-          # ZIP limits
           MAX_SONGS=20
           MAX_BYTES=1500000000
 
@@ -266,15 +265,36 @@ jobs:
               echo "Queued: $REL_PATH"
             done
 
-            echo "Downloading LFS objects for this batch..."
-
+            echo "Starting LFS download..."
             date -u
+
+            : > "$GIT_LFS_PROGRESS"
+
+            # Stream progress file into the Actions log.
+            tail -n 0 -F "$GIT_LFS_PROGRESS" &
+            TAIL_PID=$!
+
+            set +e
 
             git -C "$ESE_DIR" lfs pull \
               --include="$INCLUDES" \
               origin
 
+            PULL_STATUS=$?
+
+            set -e
+
+            kill "$TAIL_PID" 2>/dev/null || true
+            wait "$TAIL_PID" 2>/dev/null || true
+
             date -u
+
+            if (( PULL_STATUS != 0 )); then
+              echo "::error::Git LFS download failed"
+              exit "$PULL_STATUS"
+            fi
+
+            echo "LFS download completed successfully."
 
             echo "::endgroup::"
 
@@ -284,6 +304,8 @@ jobs:
               SONG_DIR="$ESE_DIR/$REL_PATH"
 
               echo "::group::ZIP $REL_PATH"
+
+              ZIP_START=$(date +%s)
 
               python - "$SONG_DIR" <<'PY'
           import sys
@@ -330,10 +352,13 @@ jobs:
               BATCH_COUNT=$((BATCH_COUNT + 1))
               BATCH_BYTES=$((BATCH_BYTES + SONG_BYTES))
 
-              echo "ZIP completed: $REL_PATH"
+              ZIP_END=$(date +%s)
 
-              # Restore LFS pointer in working tree.
-              # Keep downloaded objects in .git/lfs/objects.
+              echo "ZIP completed: $REL_PATH"
+              echo "ZIP time: $((ZIP_END - ZIP_START)) seconds"
+
+              # Restore pointer in working tree.
+              # Keep downloaded LFS objects in the cache.
               git -C "$ESE_DIR" checkout -- "$REL_PATH"
 
               echo "::endgroup::"
