@@ -1,0 +1,84 @@
+name: Build genre archives
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 3 * * 0"   # 毎週日曜 03:00 UTC(ESE サーバーへの負荷を考えて頻度は低めに)
+
+permissions:
+  contents: write
+
+env:
+  SRC: https://ese.tjadataba.se/ESE/ESE.git
+  TAG: latest
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ensure release exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \
+            || gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+                 --title "ESE genre archives" \
+                 --notes "Genre-by-genre archives of ESE. Large genres are split into parts (.zip, .z01, .z02 ...); extract the .zip with 7-Zip."
+
+  build:
+    needs: prepare
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 2          # サーバーと GitHub のディスクに優しく
+      matrix:
+        genre:
+          - "01 Pop"
+          - "02 Anime"
+          - "03 Vocaloid"
+          - "04 Children and Folk"
+          - "05 Variety"
+          - "06 Classical"
+          - "07 Game Music"
+          - "08 Live Festival Mode"
+          - "09 Namco Original"
+          - "10 Taiko Towers"
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Sparse clone only this genre
+        env:
+          GENRE: ${{ matrix.genre }}
+          GIT_LFS_SKIP_SMUDGE: "1"
+        run: |
+          git lfs install --skip-repo
+          git clone --depth 1 --filter=blob:none --sparse -b master "$SRC" ese
+          cd ese
+          git sparse-checkout set "$GENRE"
+          git lfs pull --include="$GENRE/**"
+          du -sh "$GENRE"
+
+      - name: Zip (split at 1900 MB; release assets are limited to 2 GiB each)
+        env:
+          GENRE: ${{ matrix.genre }}
+        run: |
+          slug="ESE_$(echo "$GENRE" | tr ' ' '_')"
+          mkdir out
+          cd ese
+          zip -r -0 -s 1900m "../out/${slug}.zip" "$GENRE" -x "*/.git/*" > /dev/null
+          ls -lh ../out
+
+      - name: Upload to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GENRE: ${{ matrix.genre }}
+        run: |
+          slug="ESE_$(echo "$GENRE" | tr ' ' '_')"
+          # 古い分割パートが残らないよう、このジャンルの既存アセットを先に削除
+          gh release view "$TAG" --json assets -q '.assets[].name' \
+            | grep -E "^${slug}\.(zip|z[0-9]+)$" \
+            | xargs -r -I{} gh release delete-asset "$TAG" {} -y
+          gh release upload "$TAG" out/* --clobber
