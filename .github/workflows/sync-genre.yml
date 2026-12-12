@@ -1,23 +1,22 @@
 
-name: ESE Multi-Genre New Songs
+name: ESE Genre Sync Core
 
 on:
-  schedule:
-    - cron: "0 */6 * * *"
-  workflow_dispatch:
+  workflow_call:
     inputs:
-      download_existing:
-        description: "初回に現在の全曲を取得する"
+      genre_id:
         required: true
+        type: string
+      category:
+        required: true
+        type: string
+      download_existing:
+        required: false
         type: boolean
         default: false
 
 permissions:
   contents: write
-
-concurrency:
-  group: ese-multi-genre
-  cancel-in-progress: false
 
 jobs:
   update:
@@ -27,9 +26,10 @@ jobs:
       ESE_URL: https://ese.tjadataba.se/ESE/ESE.git
       ESE_BRANCH: master
       ESE_DIR: /tmp/ese-source
-      STATE_FILE: .github/ese-seen-8genres.txt
-      RELEASE_TAG: ese-multi-genre
-      DOWNLOAD_EXISTING: ${{ github.event_name == 'workflow_dispatch' && inputs.download_existing || false }}
+      GENRE_ID: ${{ inputs.genre_id }}
+      CATEGORY: ${{ inputs.category }}
+      DOWNLOAD_EXISTING: ${{ inputs.download_existing }}
+      STATE_FILE: .github/ese-state/${{ inputs.genre_id }}.txt
 
     steps:
       - name: Checkout own repository
@@ -58,20 +58,12 @@ jobs:
 
           git -C "$ESE_DIR" lfs install --local
 
-          git -C "$ESE_DIR" sparse-checkout set \
-            "01 Pop" \
-            "02 Anime" \
-            "03 Vocaloid" \
-            "04 Children and Folk" \
-            "05 Variety" \
-            "06 Classical" \
-            "07 Game Music" \
-            "09 Namco Original"
+          git -C "$ESE_DIR" sparse-checkout set "$CATEGORY"
 
           echo "ESE_SOURCE_SHA=$(git -C "$ESE_DIR" rev-parse HEAD)" \
             >> "$GITHUB_ENV"
 
-      - name: Detect new song folders
+      - name: Detect new songs
         id: detect
         run: |
           set -euo pipefail
@@ -80,40 +72,26 @@ jobs:
           import os
           from pathlib import Path
 
-          categories = [
-              "01 Pop",
-              "02 Anime",
-              "03 Vocaloid",
-              "04 Children and Folk",
-              "05 Variety",
-              "06 Classical",
-              "07 Game Music",
-              "09 Namco Original",
-          ]
-
           root = Path(os.environ["ESE_DIR"])
+          category = os.environ["CATEGORY"]
           state = Path(os.environ["STATE_FILE"])
+          legacy = Path(".github/ese-seen-8genres.txt")
+
           current_file = Path("/tmp/ese-current.txt")
           new_file = Path("/tmp/ese-new.txt")
 
-          current = []
+          folder = root / category
 
-          for category in categories:
-              folder = root / category
+          if not folder.is_dir():
+              raise SystemExit(f"Category not found: {category}")
 
-              if not folder.is_dir():
-                  raise SystemExit(
-                      f"Category directory not found: {category}"
-                  )
-
-              for item in sorted(folder.iterdir()):
-                  if item.is_dir():
-                      current.append((category, item.name))
-
-          current.sort()
+          current = sorted(
+              item.name for item in folder.iterdir()
+              if item.is_dir()
+          )
 
           current_file.write_text(
-              "".join(f"{c}\t{s}\n" for c, s in current),
+              "".join(name + "\n" for name in current),
               encoding="utf-8"
           )
 
@@ -123,25 +101,42 @@ jobs:
 
           if download_all:
               new_songs = current
-              print("Full initial download selected.")
+              print("Full download selected.")
+
           elif state.exists():
               previous = set(
-                  tuple(line.split("\t", 1))
-                  for line in state.read_text(
-                      encoding="utf-8"
-                  ).splitlines()
-                  if "\t" in line
+                  state.read_text(encoding="utf-8").splitlines()
               )
               new_songs = [
-                  item for item in current
-                  if item not in previous
+                  name for name in current if name not in previous
               ]
+
+          elif legacy.exists():
+              previous = set()
+
+              for line in legacy.read_text(
+                  encoding="utf-8"
+              ).splitlines():
+                  if "\t" not in line:
+                      continue
+
+                  old_category, old_song = line.split("\t", 1)
+
+                  if old_category == category:
+                      previous.add(old_song)
+
+              new_songs = [
+                  name for name in current if name not in previous
+              ]
+
+              print("Using previous 8-genre tracking list.")
+
           else:
               new_songs = []
-              print("No tracking file: recording baseline only.")
+              print("No previous tracking list. Saving baseline.")
 
           new_file.write_text(
-              "".join(f"{c}\t{s}\n" for c, s in new_songs),
+              "".join(name + "\n" for name in new_songs),
               encoding="utf-8"
           )
 
@@ -149,31 +144,36 @@ jobs:
               f.write(f"count={len(new_songs)}\n")
 
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
-              f.write("## ESE 8ジャンル更新\n")
-              f.write(f"- 現在の曲フォルダ数: {len(current)}\n")
+              f.write(f"## {category}\n")
+              f.write(f"- 現在の曲数: {len(current)}\n")
               f.write(f"- 今回の取得対象: {len(new_songs)}\n")
 
-          print(f"Current folders: {len(current)}")
-          print(f"New folders: {len(new_songs)}")
+          print(f"Current: {len(current)}")
+          print(f"New: {len(new_songs)}")
           PY
 
-      - name: Prepare GitHub Release
+      - name: Prepare monthly Release
         if: steps.detect.outputs.count != '0'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
 
+          MONTH=$(date -u +%Y-%m)
+          RELEASE_TAG="ese-${GENRE_ID}-${MONTH}"
+
+          echo "RELEASE_TAG=$RELEASE_TAG" >> "$GITHUB_ENV"
+
           if ! gh release view "$RELEASE_TAG" \
             --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
 
             gh release create "$RELEASE_TAG" \
               --repo "$GITHUB_REPOSITORY" \
-              --title "ESE Multi-Genre Songs" \
-              --notes "ESE songs from categories 01-07 and 09."
+              --title "ESE ${CATEGORY} ${MONTH}" \
+              --notes "ESE songs: ${CATEGORY}"
           fi
 
-      - name: Download LFS files and upload ZIPs
+      - name: Download LFS and upload ZIP batches
         if: steps.detect.outputs.count != '0'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -181,10 +181,44 @@ jobs:
         run: |
           set -euo pipefail
 
-          while IFS=$'\t' read -r CATEGORY SONG || \
-            [ -n "${CATEGORY:-}${SONG:-}" ]; do
+          BATCH_COUNT=0
+          BATCH_BYTES=0
+          BATCH_INDEX=1
 
-            [ -n "${CATEGORY:-}" ] || continue
+          MAX_SONGS=20
+          MAX_BYTES=1500000000
+
+          ZIP_PATH="/tmp/${GENRE_ID}-${GITHUB_RUN_ID}-part$(printf '%03d' "$BATCH_INDEX").zip"
+
+          upload_batch() {
+            if (( BATCH_COUNT == 0 )); then
+              return
+            fi
+
+            zip -T "$ZIP_PATH"
+
+            SIZE=$(stat -c '%s' "$ZIP_PATH")
+
+            if (( SIZE >= 1800000000 )); then
+              echo "::error::ZIP exceeds safe size limit"
+              exit 1
+            fi
+
+            gh release upload "$RELEASE_TAG" "$ZIP_PATH" \
+              --repo "$GITHUB_REPOSITORY"
+
+            echo "Uploaded: $ZIP_PATH"
+
+            rm -f "$ZIP_PATH"
+
+            BATCH_INDEX=$((BATCH_INDEX + 1))
+            BATCH_COUNT=0
+            BATCH_BYTES=0
+
+            ZIP_PATH="/tmp/${GENRE_ID}-${GITHUB_RUN_ID}-part$(printf '%03d' "$BATCH_INDEX").zip"
+          }
+
+          while IFS= read -r SONG || [ -n "${SONG:-}" ]; do
             [ -n "${SONG:-}" ] || continue
 
             REL_PATH="$CATEGORY/$SONG"
@@ -192,12 +226,10 @@ jobs:
 
             echo "Processing: $REL_PATH"
 
-            # 対象曲のLFS実データを取得
             git -C "$ESE_DIR" lfs pull \
               --include="$REL_PATH/**" \
               origin
 
-            # LFSポインタが残っていないか検査
             python - "$SONG_DIR" <<'PY'
           import sys
           from pathlib import Path
@@ -206,7 +238,7 @@ jobs:
           prefix = b"version https://git-lfs.github.com/spec/v1"
 
           if not root.is_dir():
-              raise SystemExit(f"Song folder missing: {root}")
+              raise SystemExit(f"Missing folder: {root}")
 
           for path in root.rglob("*"):
               if not path.is_file():
@@ -221,59 +253,28 @@ jobs:
                   )
           PY
 
-            # ジャンル名と曲名からZIP名を生成
-            SAFE_NAME=$(python - "$CATEGORY" "$SONG" <<'PY'
-          import re
-          import sys
-          import hashlib
+            SONG_BYTES=$(du -sb "$SONG_DIR" | cut -f1)
 
-          category, song = sys.argv[1], sys.argv[2]
-          raw = category + "/" + song
-
-          slug = re.sub(
-              r"[^A-Za-z0-9._-]+", "-", song
-          ).strip("-")[:65] or "song"
-
-          digest = hashlib.sha256(
-              raw.encode("utf-8")
-          ).hexdigest()[:12]
-
-          category_id = category[:2]
-
-          print(f"ESE-{category_id}-{slug}-{digest}.zip")
-          PY
-          )
-
-            ZIP_PATH="/tmp/$SAFE_NAME"
-
-            # ジャンル名を含むフォルダ構成でZIP化
-            cd "$ESE_DIR"
-            zip -qr "$ZIP_PATH" "$REL_PATH"
-
-            # ZIPの整合性確認
-            zip -T "$ZIP_PATH"
-
-            # GitHub Releaseの1ファイル上限に余裕を持たせる
-            SIZE=$(stat -c '%s' "$ZIP_PATH")
-
-            if (( SIZE >= 1900000000 )); then
-              echo "::error::ZIP is too large: $REL_PATH"
+            if (( SONG_BYTES > MAX_BYTES )); then
+              echo "::error::Single song exceeds batch size limit: $REL_PATH"
               exit 1
             fi
 
-            # Releaseへ追加
-            gh release upload "$RELEASE_TAG" "$ZIP_PATH" \
-              --repo "$GITHUB_REPOSITORY" \
-              --clobber
+            if (( BATCH_COUNT > 0 )) && \
+               (( BATCH_COUNT >= MAX_SONGS || BATCH_BYTES + SONG_BYTES > MAX_BYTES )); then
+              upload_batch
+            fi
 
-            echo "Uploaded: $SAFE_NAME"
+            cd "$ESE_DIR"
+            zip -qr "$ZIP_PATH" "$REL_PATH"
 
-            rm -f "$ZIP_PATH"
+            BATCH_COUNT=$((BATCH_COUNT + 1))
+            BATCH_BYTES=$((BATCH_BYTES + SONG_BYTES))
 
-            # 作業ツリーをLFSポインタ状態に戻す
+            echo "Added: $REL_PATH"
+
             git -C "$ESE_DIR" checkout -- "$REL_PATH"
 
-            # 次の曲のためにLFSキャッシュを解放
             rm -rf "$ESE_DIR/.git/lfs/objects"
             rm -rf "$ESE_DIR/.git/lfs/incomplete"
 
@@ -282,12 +283,15 @@ jobs:
 
           done < /tmp/ese-new.txt
 
-      - name: Save tracking list
+          upload_batch
+
+      - name: Save genre tracking list
         if: success()
         run: |
           set -euo pipefail
 
           mkdir -p "$(dirname "$STATE_FILE")"
+
           cp /tmp/ese-current.txt "$STATE_FILE"
 
           git add "$STATE_FILE"
@@ -297,7 +301,8 @@ jobs:
             git config user.email \
               "41898282+github-actions[bot]@users.noreply.github.com"
 
-            git commit -m "Update ESE 8 genre tracking list"
+            git commit -m "Update ${GENRE_ID} ESE tracking"
+
             git push origin "HEAD:${GITHUB_REF_NAME}"
           else
             echo "Tracking list unchanged."
