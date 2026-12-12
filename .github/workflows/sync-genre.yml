@@ -96,7 +96,8 @@ jobs:
           )
 
           download_all = (
-              os.environ.get("DOWNLOAD_EXISTING", "").lower() == "true"
+              os.environ.get("DOWNLOAD_EXISTING", "").lower()
+              == "true"
           )
 
           if download_all:
@@ -107,6 +108,7 @@ jobs:
               previous = set(
                   state.read_text(encoding="utf-8").splitlines()
               )
+
               new_songs = [
                   name for name in current if name not in previous
               ]
@@ -145,8 +147,8 @@ jobs:
 
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
               f.write(f"## {category}\n")
-              f.write(f"- 現在の曲数: {len(current)}\n")
-              f.write(f"- 今回の取得対象: {len(new_songs)}\n")
+              f.write(f"- Current songs: {len(current)}\n")
+              f.write(f"- Songs to download: {len(new_songs)}\n")
 
           print(f"Current: {len(current)}")
           print(f"New: {len(new_songs)}")
@@ -181,12 +183,19 @@ jobs:
         run: |
           set -euo pipefail
 
+          # Git LFS parallel transfer settings
+          git -C "$ESE_DIR" config lfs.concurrenttransfers 8
+
+          # Download 5 songs per LFS request
+          LFS_BATCH_SIZE=5
+
+          # ZIP limits
+          MAX_SONGS=20
+          MAX_BYTES=1500000000
+
           BATCH_COUNT=0
           BATCH_BYTES=0
           BATCH_INDEX=1
-
-          MAX_SONGS=20
-          MAX_BYTES=1500000000
 
           ZIP_PATH="/tmp/${GENRE_ID}-${GITHUB_RUN_ID}-part$(printf '%03d' "$BATCH_INDEX").zip"
 
@@ -195,6 +204,7 @@ jobs:
               return
             fi
 
+            echo "Checking ZIP: $ZIP_PATH"
             zip -T "$ZIP_PATH"
 
             SIZE=$(stat -c '%s' "$ZIP_PATH")
@@ -204,10 +214,10 @@ jobs:
               exit 1
             fi
 
+            echo "Uploading ZIP: $ZIP_PATH ($SIZE bytes)"
+
             gh release upload "$RELEASE_TAG" "$ZIP_PATH" \
               --repo "$GITHUB_REPOSITORY"
-
-            echo "Uploaded: $ZIP_PATH"
 
             rm -f "$ZIP_PATH"
 
@@ -218,19 +228,64 @@ jobs:
             ZIP_PATH="/tmp/${GENRE_ID}-${GITHUB_RUN_ID}-part$(printf '%03d' "$BATCH_INDEX").zip"
           }
 
-          while IFS= read -r SONG || [ -n "${SONG:-}" ]; do
-            [ -n "${SONG:-}" ] || continue
+          mapfile -t SONGS < /tmp/ese-new.txt
 
-            REL_PATH="$CATEGORY/$SONG"
-            SONG_DIR="$ESE_DIR/$REL_PATH"
+          TOTAL=${#SONGS[@]}
 
-            echo "Processing: $REL_PATH"
+          echo "Total songs: $TOTAL"
+
+          for ((START=0; START<TOTAL; START+=LFS_BATCH_SIZE)); do
+
+            END=$((START + LFS_BATCH_SIZE))
+
+            if (( END > TOTAL )); then
+              END=$TOTAL
+            fi
+
+            echo "::group::LFS download batch $((START / LFS_BATCH_SIZE + 1))"
+
+            INCLUDES=""
+
+            for ((I=START; I<END; I++)); do
+              SONG="${SONGS[$I]}"
+
+              if [[ "$SONG" == *","* ]]; then
+                echo "::error::Song folder contains comma: $SONG"
+                exit 1
+              fi
+
+              REL_PATH="$CATEGORY/$SONG"
+              PATTERN="$REL_PATH/**"
+
+              if [[ -n "$INCLUDES" ]]; then
+                INCLUDES="${INCLUDES},${PATTERN}"
+              else
+                INCLUDES="$PATTERN"
+              fi
+
+              echo "Queued: $REL_PATH"
+            done
+
+            echo "Downloading LFS objects for this batch..."
+
+            date -u
 
             git -C "$ESE_DIR" lfs pull \
-              --include="$REL_PATH/**" \
+              --include="$INCLUDES" \
               origin
 
-            python - "$SONG_DIR" <<'PY'
+            date -u
+
+            echo "::endgroup::"
+
+            for ((I=START; I<END; I++)); do
+              SONG="${SONGS[$I]}"
+              REL_PATH="$CATEGORY/$SONG"
+              SONG_DIR="$ESE_DIR/$REL_PATH"
+
+              echo "::group::ZIP $REL_PATH"
+
+              python - "$SONG_DIR" <<'PY'
           import sys
           from pathlib import Path
 
@@ -253,37 +308,42 @@ jobs:
                   )
           PY
 
-            SONG_BYTES=$(du -sb "$SONG_DIR" | cut -f1)
+              SONG_BYTES=$(du -sb "$SONG_DIR" | cut -f1)
 
-            if (( SONG_BYTES > MAX_BYTES )); then
-              echo "::error::Single song exceeds batch size limit: $REL_PATH"
-              exit 1
-            fi
+              echo "Song size: $SONG_BYTES bytes"
 
-            if (( BATCH_COUNT > 0 )) && \
-               (( BATCH_COUNT >= MAX_SONGS || BATCH_BYTES + SONG_BYTES > MAX_BYTES )); then
-              upload_batch
-            fi
+              if (( SONG_BYTES > MAX_BYTES )); then
+                echo "::error::Single song exceeds ZIP batch size limit"
+                exit 1
+              fi
 
-            cd "$ESE_DIR"
-            zip -qr "$ZIP_PATH" "$REL_PATH"
+              if (( BATCH_COUNT > 0 )) && \
+                 (( BATCH_COUNT >= MAX_SONGS || BATCH_BYTES + SONG_BYTES > MAX_BYTES )); then
+                upload_batch
+              fi
 
-            BATCH_COUNT=$((BATCH_COUNT + 1))
-            BATCH_BYTES=$((BATCH_BYTES + SONG_BYTES))
+              (
+                cd "$ESE_DIR"
+                zip -qr "$ZIP_PATH" "$REL_PATH"
+              )
 
-            echo "Added: $REL_PATH"
+              BATCH_COUNT=$((BATCH_COUNT + 1))
+              BATCH_BYTES=$((BATCH_BYTES + SONG_BYTES))
 
-            git -C "$ESE_DIR" checkout -- "$REL_PATH"
+              echo "ZIP completed: $REL_PATH"
 
-            rm -rf "$ESE_DIR/.git/lfs/objects"
-            rm -rf "$ESE_DIR/.git/lfs/incomplete"
+              # Restore LFS pointer in working tree.
+              # Keep downloaded objects in .git/lfs/objects.
+              git -C "$ESE_DIR" checkout -- "$REL_PATH"
 
-            mkdir -p "$ESE_DIR/.git/lfs/objects"
-            mkdir -p "$ESE_DIR/.git/lfs/incomplete"
+              echo "::endgroup::"
+            done
 
-          done < /tmp/ese-new.txt
+          done
 
           upload_batch
+
+          echo "All songs processed."
 
       - name: Save genre tracking list
         if: success()
@@ -291,7 +351,6 @@ jobs:
           set -euo pipefail
 
           mkdir -p "$(dirname "$STATE_FILE")"
-
           cp /tmp/ese-current.txt "$STATE_FILE"
 
           git add "$STATE_FILE"
@@ -303,7 +362,26 @@ jobs:
 
             git commit -m "Update ${GENRE_ID} ESE tracking"
 
-            git push origin "HEAD:${GITHUB_REF_NAME}"
+            PUSHED=false
+
+            for attempt in 1 2 3 4 5; do
+              git fetch origin "$GITHUB_REF_NAME"
+
+              git rebase "origin/$GITHUB_REF_NAME"
+
+              if git push origin "HEAD:${GITHUB_REF_NAME}"; then
+                PUSHED=true
+                break
+              fi
+
+              echo "Push retry: $attempt"
+              sleep 5
+            done
+
+            if [ "$PUSHED" != "true" ]; then
+              echo "::error::Could not push tracking list"
+              exit 1
+            fi
           else
             echo "Tracking list unchanged."
           fi
