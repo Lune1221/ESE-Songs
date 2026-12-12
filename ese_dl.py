@@ -34,6 +34,26 @@ def walk(path):
         elif e["type"] == "file":
             yield e["path"]
 
+def walk_tree(genre):
+    """git/trees API で一括取得(ページ分割)。フォルダを1つずつ辿るより圧倒的に速い"""
+    sha = None
+    for e in api_list(""):
+        if e["type"] == "dir" and e["name"] == genre:
+            sha = e["sha"]
+    if not sha:
+        raise RuntimeError("ジャンルが見つかりません: " + genre)
+    files, page = [], 1
+    while True:
+        url = f"{BASE}/api/v1/repos/{REPO}/git/trees/{sha}?recursive=true&per_page=1000&page={page}"
+        d = json.load(get(url))
+        tree = d.get("tree") or []
+        files += [genre + "/" + t["path"] for t in tree if t["type"] == "blob"]
+        print(f"  一覧取得中... {len(files)} 件", flush=True)
+        if not tree or page * 1000 >= (d.get("total_count") or 0):
+            break
+        page += 1
+    return files
+
 def download(path):
     dest = os.path.join(OUT, path)
     # LFS 実体も返してくれる /media/ を使う
@@ -64,7 +84,15 @@ def main():
         return
     genre = sys.argv[1]
     print(f"ファイル一覧を取得中: {genre}")
-    files = list(walk(genre))
+    try:
+        files = walk_tree(genre)
+    except Exception as e:
+        print(f"一括取得に失敗({e})。フォルダを順に辿る方式に切り替えます", flush=True)
+        files = []
+        for p in walk(genre):
+            files.append(p)
+            if len(files) % 50 == 0:
+                print(f"  一覧取得中... {len(files)} 件", flush=True)
     print(f"{len(files)} 個のファイル")
     failed = 0
     for i, p in enumerate(files, 1):
