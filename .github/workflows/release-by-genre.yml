@@ -4,11 +4,15 @@ on:
   workflow_dispatch:
     inputs:
       genre:
-        description: "特定ジャンルだけ実行(空欄なら全ジャンル) 例: 10 Taiko Towers"
+        description: "このジャンルだけ強制的に作り直す(空欄なら変更があったジャンルのみ) 例: 09 Namco Original"
         required: false
         default: ""
+      force_all:
+        description: "全ジャンルを強制的に作り直す"
+        type: boolean
+        default: false
   schedule:
-    - cron: "0 3 * * 0"   # 毎週日曜 03:00 UTC
+    - cron: "0 3 * * *"   # 毎日 03:00 UTC(変更チェックだけなので軽い)
 
 permissions:
   contents: write
@@ -16,40 +20,75 @@ permissions:
 env:
   TAG: latest
   GH_REPO: ${{ github.repository }}
+  API: https://ese.tjadataba.se/api/v1/repos/ESE/ESE
 
 jobs:
   prepare:
     runs-on: ubuntu-latest
     outputs:
-      genres: ${{ steps.g.outputs.genres }}
+      matrix: ${{ steps.check.outputs.matrix }}
+      count: ${{ steps.check.outputs.count }}
     steps:
-      - id: g
-        env:
-          INPUT_GENRE: ${{ github.event.inputs.genre }}
-        run: |
-          if [ -n "$INPUT_GENRE" ]; then
-            echo "genres=$(jq -cn --arg g "$INPUT_GENRE" '[$g]')" >> "$GITHUB_OUTPUT"
-          else
-            echo 'genres=["01 Pop","02 Anime","03 Vocaloid","04 Children and Folk","05 Variety","06 Classical","07 Game Music","08 Live Festival Mode","09 Namco Original","10 Taiko Towers"]' >> "$GITHUB_OUTPUT"
-          fi
       - name: Ensure release exists
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \
-            || gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+          gh release view "$TAG" \
+            || gh release create "$TAG" \
                  --title "ESE genre archives" \
                  --notes "Genre-by-genre archives of ESE. Large genres are split into parts (.zip, .z01, .z02 ...); put all parts in one folder and extract the .zip with 7-Zip."
 
+      - name: Detect changed genres
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_GENRE: ${{ github.event.inputs.genre }}
+          FORCE_ALL: ${{ github.event.inputs.force_all }}
+        run: |
+          set -euo pipefail
+          curl -fsS --retry 3 --max-time 60 "$API/contents/?ref=master" > root.json
+
+          mkdir -p state
+          gh release download "$TAG" --pattern 'state_*.json' --dir state || true
+          gh release view "$TAG" --json assets -q '.assets[].name' > assets.txt
+
+          : > list.jsonl
+          while IFS= read -r G; do
+            sha=$(jq -r --arg g "$G" '.[] | select(.name==$g) | .sha' root.json)
+            slug="ESE_$(echo "$G" | tr ' ' '_')"
+            old=""; oldcount="-"
+            if [ -f "state/state_${slug}.json" ]; then
+              old=$(jq -r '.sha // ""' "state/state_${slug}.json")
+              oldcount=$(jq -r '.count // "-"' "state/state_${slug}.json")
+            fi
+            reason=""
+            if [ "$FORCE_ALL" = "true" ]; then reason="force_all"
+            elif [ "$INPUT_GENRE" = "$G" ]; then reason="指定されたジャンル"
+            elif [ "$sha" != "$old" ]; then reason="変更あり(前回の曲数: $oldcount)"
+            elif ! grep -qx "${slug}.zip" assets.txt; then reason="zip が Release にない"
+            fi
+            if [ -n "$reason" ]; then
+              echo "更新: $G  [$reason]"
+              jq -cn --arg genre "$G" --arg sha "$sha" '{genre:$genre, sha:$sha}' >> list.jsonl
+            else
+              echo "変更なし: $G (曲数 $oldcount)"
+            fi
+          done < <(jq -r '.[] | select(.type=="dir" and (.name|test("^[0-9]"))) | .name' root.json)
+
+          matrix=$(jq -cs . list.jsonl)
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          echo "count=$(jq length <<<"$matrix")" >> "$GITHUB_OUTPUT"
+
   build:
     needs: prepare
+    if: needs.prepare.outputs.count != '0'
     runs-on: ubuntu-latest
     timeout-minutes: 350
     strategy:
       fail-fast: false
       max-parallel: 2
       matrix:
-        genre: ${{ fromJson(needs.prepare.outputs.genres) }}
+        include: ${{ fromJson(needs.prepare.outputs.matrix) }}
     steps:
       - name: Free disk space
         run: |
@@ -174,7 +213,6 @@ jobs:
 
           main()
           PYEOF
-          # 失敗が出ても最大3回までやり直す(取得済みはスキップされる)
           for i in 1 2 3; do
             python3 -u ese_dl.py "$GENRE" && break
             echo "retry $i"; sleep 30
@@ -185,9 +223,14 @@ jobs:
       - name: Zip (split at 1900 MB; release assets are limited to 2 GiB each)
         env:
           GENRE: ${{ matrix.genre }}
+          SHA: ${{ matrix.sha }}
         run: |
           slug="ESE_$(echo "$GENRE" | tr ' ' '_')"
-          mkdir out
+          count=$(find "ESE/$GENRE" -type f -name '*.tja' | wc -l)
+          echo "曲数(.tja): $count"
+          mkdir out state_out
+          jq -cn --arg sha "$SHA" --argjson count "$count" --arg at "$(date -u +%FT%TZ)" \
+            '{sha:$sha, count:$count, built_at:$at}' > "state_out/state_${slug}.json"
           cd ESE
           zip -r -0 -s 1900m "../out/${slug}.zip" "$GENRE" > /dev/null
           cd ..
@@ -204,3 +247,5 @@ jobs:
             | grep -E "^${slug}\.(zip|z[0-9]+)$" \
             | xargs -r -I{} gh release delete-asset "$TAG" {} -y || true
           gh release upload "$TAG" out/* --clobber
+          # 状態ファイルは zip のアップロードが成功した後にだけ更新する
+          gh release upload "$TAG" state_out/* --clobber
