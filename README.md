@@ -5,7 +5,7 @@
 
 ## ダウンロード
 
-[![Download Latest](https://shields.io)](https://github.com/Lune1221/ESE-Songs/releases/tag/latest)
+[![Download](https://shields.io)](https://github.com)
 
 
 欲しいジャンルの `ESE_xx_....zip` をダウンロードしてください。
