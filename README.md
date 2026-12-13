@@ -1,14 +1,29 @@
 # ESE-Songs
 
+[![Latest release](https://img.shields.io/github/release-date/Lune1221/ESE-Songs?label=last%20updated)](https://github.com/Lune1221/ESE-Songs/releases/tag/latest)
+[![Downloads](https://img.shields.io/github/downloads/Lune1221/ESE-Songs/total?label=downloads)](https://github.com/Lune1221/ESE-Songs/releases/tag/latest)
+[![Build](https://img.shields.io/github/actions/workflow/status/Lune1221/ESE-Songs/release-by-genre.yml?label=auto%20update)](https://github.com/Lune1221/ESE-Songs/actions/workflows/release-by-genre.yml)
+[![Source](https://img.shields.io/badge/source-ESE-orange)](https://ese.tjadataba.se/ESE/ESE)
+
 [ESE (Every Song Ever)](https://ese.tjadataba.se/ESE/ESE) の楽曲を、**ジャンルごとにまとめてダウンロード**できるようにするためのリポジトリです。
 楽曲データそのものはこのリポジトリには置かず、GitHub Actions が ESE から取得して zip にし、**Releases** に載せています。
 
 ## ダウンロード
 
-[![Download](https://shields.io)](https://github.com)
-
+**👉 [Releases / latest](https://github.com/Lune1221/ESE-Songs/releases/tag/latest)**
 
 欲しいジャンルの `ESE_xx_....zip` をダウンロードしてください。
+
+[![01 Pop](https://img.shields.io/badge/01_Pop-download-blue?logo=github)](https://github.com/Lune1221/ESE-Songs/releases/tag/latest)
+[![02 Anime](https://img.shields.io/badge/02_Anime-download-blue?logo=github)](https://github.com/Lune1221/ESE-Songs/releases/tag/latest)
+[![03 Vocaloid](https://img.shields.io/badge/03_Vocaloid-download-blue?logo=github)](https://github.com/Lune1221/ESE-Songs/releases/tag/latest)
+[![04 Children and Folk](https://img.shields.io/badge/04_Children_and_Folk-download-blue?logo=github)](https://github.com/Lune1221/ESE-Songs/releases/tag/latest)
+[![05 Variety](https://img.shields.io/badge/05_Variety-download-blue?logo=github)](https://github.com/Lune1221/ESE-Songs/releases/tag/latest)
+[![06 Classical](https://img.shields.io/badge/06_Classical-download-blue?logo=github)](https://github.com/Lune1221/ESE-Songs/releases/tag/latest)
+[![07 Game Music](https://img.shields.io/badge/07_Game_Music-download-blue?logo=github)](https://github.com/Lune1221/ESE-Songs/releases/tag/latest)
+[![08 Live Festival Mode](https://img.shields.io/badge/08_Live_Festival_Mode-download-blue?logo=github)](https://github.com/Lune1221/ESE-Songs/releases/tag/latest)
+[![09 Namco Original](https://img.shields.io/badge/09_Namco_Original-download-blue?logo=github)](https://github.com/Lune1221/ESE-Songs/releases/tag/latest)
+[![10 Taiko Towers](https://img.shields.io/badge/10_Taiko_Towers-download-blue?logo=github)](https://github.com/Lune1221/ESE-Songs/releases/tag/latest)
 
 | ファイル名 | ジャンル |
 |---|---|
