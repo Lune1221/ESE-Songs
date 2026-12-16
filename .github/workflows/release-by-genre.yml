@@ -29,14 +29,45 @@ jobs:
       matrix: ${{ steps.check.outputs.matrix }}
       count: ${{ steps.check.outputs.count }}
     steps:
-      - name: Ensure release exists
+      - name: Ensure release exists and update its description
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view "$TAG" \
-            || gh release create "$TAG" \
-                 --title "ESE genre archives" \
-                 --notes "Genre-by-genre archives of ESE. Large genres are split into parts (.zip, .z01, .z02 ...); put all parts in one folder and extract the .zip with 7-Zip."
+          cat > notes.md <<'NOTES'
+          ## ESE ジャンル別ダウンロード
+
+          [ESE (Every Song Ever)](https://ese.tjadataba.se/ESE/ESE) の楽曲を、ジャンルごとに zip にまとめたものです。
+          欲しいジャンルの `ESE_xx_....zip` をダウンロードしてください。
+
+          | ファイル | ジャンル |
+          |---|---|
+          | `ESE_01_Pop` | 01 Pop |
+          | `ESE_02_Anime` | 02 Anime |
+          | `ESE_03_Vocaloid` | 03 Vocaloid |
+          | `ESE_04_Children_and_Folk` | 04 Children and Folk |
+          | `ESE_05_Variety` | 05 Variety |
+          | `ESE_06_Classical` | 06 Classical |
+          | `ESE_07_Game_Music` | 07 Game Music |
+          | `ESE_08_Live_Festival_Mode` | 08 Live Festival Mode |
+          | `ESE_09_Namco_Original` | 09 Namco Original |
+          | `ESE_10_Taiko_Towers` | 10 Taiko Towers |
+
+          ### 分割されている場合
+          1ファイル 2GiB までの制限のため、大きいジャンルは `.zip` `.z01` `.z02` … に分割されています。
+          **すべて同じフォルダに置いて**、7-Zip などで `.zip` を展開してください。
+
+          ### 更新について
+          毎日 ESE の変更をチェックし、**変更があったジャンルの zip だけ**を自動で作り直します。
+          `state_*.json` は更新チェック用の記録なので、ダウンロードは不要です。
+
+          iPad などで分割 zip が扱えない場合は、リポジトリの README にある `ese_dl.py` を使ってください。
+
+          出典: [ESE (TJADB)](https://ese.tjadataba.se/ESE/ESE)。権利は各権利者に帰属します。
+          NOTES
+          sed -i 's/^          //' notes.md
+          gh release view "$TAG" >/dev/null 2>&1 \
+            || gh release create "$TAG" --title "ESE genre archives" --notes-file notes.md
+          gh release edit "$TAG" --title "ESE genre archives" --notes-file notes.md
 
       - name: Detect changed genres
         id: check
@@ -46,7 +77,9 @@ jobs:
           FORCE_ALL: ${{ github.event.inputs.force_all }}
         run: |
           set -euo pipefail
-          curl -fsS --retry 3 --max-time 60 "$API/contents/?ref=master" > root.json
+          # 証明書が期限切れなど、通常の接続に失敗したら検証なしでやり直す
+          curl -fsS --retry 3 --max-time 60 "$API/contents/?ref=master" > root.json \
+            || curl -fsSk --retry 3 --max-time 60 "$API/contents/?ref=master" > root.json
 
           mkdir -p state
           gh release download "$TAG" --pattern 'state_*.json' --dir state || true
@@ -106,59 +139,78 @@ jobs:
             python3 ese_dl.py list                 # ジャンル一覧
             python3 ese_dl.py "02 Anime"           # そのジャンルを ./ESE/02 Anime に保存
           途中で止まっても、再実行すれば取得済みファイルはスキップして続きから再開します。
+          証明書が期限切れのときは、自動で検証をスキップして続行します(無効にするなら ESE_INSECURE=0)。
           """
-          import json, os, sys, time, urllib.parse, urllib.request
+          import json, os, ssl, sys, time, urllib.parse, urllib.request
 
-          BASE = "https://ese.tjadataba.se"
+          BASE = os.environ.get("ESE_BASE", "https://ese.tjadataba.se")
           REPO = "ESE/ESE"
           BRANCH = "master"
           OUT = "ESE"
           HDR = {"User-Agent": "ese-genre-dl/1.0"}
+          CTX = None
+
 
           def get(url, retries=4):
+              global CTX
               for i in range(retries):
                   try:
-                      return urllib.request.urlopen(urllib.request.Request(url, headers=HDR), timeout=60)
+                      return urllib.request.urlopen(urllib.request.Request(url, headers=HDR), timeout=60, context=CTX)
                   except Exception as e:
+                      reason = getattr(e, "reason", e)
+                      if isinstance(reason, ssl.SSLCertVerificationError) and CTX is None and os.environ.get("ESE_INSECURE") != "0":
+                          print("!! 証明書の検証に失敗したため、検証なしで続行します", flush=True)
+                          CTX = ssl._create_unverified_context()
+                          continue
                       if i == retries - 1:
                           raise
                       time.sleep(2 * (i + 1))
+
 
           def api_list(path):
               q = urllib.parse.quote(path)
               url = f"{BASE}/api/v1/repos/{REPO}/contents/{q}?ref={BRANCH}"
               return json.load(get(url))
 
+
           def walk(path):
+              """フォルダを1つずつ辿る(予備の方式。遅い)"""
               for e in api_list(path):
                   if e["type"] == "dir":
                       yield from walk(e["path"])
                   elif e["type"] == "file":
                       yield e["path"]
 
+
           def walk_tree(genre):
-              """git/trees API で一括取得(ページ分割)。フォルダを1つずつ辿るより圧倒的に速い"""
+              """git/trees API で一括取得。ページサイズに依存せず、最後まで取得する"""
               sha = None
               for e in api_list(""):
                   if e["type"] == "dir" and e["name"] == genre:
                       sha = e["sha"]
               if not sha:
                   raise RuntimeError("ジャンルが見つかりません: " + genre)
-              files, page = [], 1
+              files, seen, page = [], set(), 1
               while True:
                   url = f"{BASE}/api/v1/repos/{REPO}/git/trees/{sha}?recursive=true&per_page=1000&page={page}"
                   d = json.load(get(url))
-                  tree = d.get("tree") or []
-                  files += [genre + "/" + t["path"] for t in tree if t["type"] == "blob"]
+                  new = []
+                  for t in d.get("tree") or []:
+                      k = (t["path"], t["sha"])
+                      if k not in seen:
+                          seen.add(k)
+                          new.append(t)
+                  files += [genre + "/" + t["path"] for t in new if t["type"] == "blob"]
                   print(f"  一覧取得中... {len(files)} 件", flush=True)
-                  if not tree or page * 1000 >= (d.get("total_count") or 0):
+                  total = d.get("total_count") or 0
+                  if not new or (total and len(seen) >= total) or page > 5000:
                       break
                   page += 1
               return files
 
+
           def download(path):
               dest = os.path.join(OUT, path)
-              # LFS 実体も返してくれる /media/ を使う
               url = f"{BASE}/{REPO}/media/branch/{BRANCH}/{urllib.parse.quote(path)}"
               r = get(url)
               size = int(r.headers.get("Content-Length") or -1)
@@ -176,16 +228,18 @@ jobs:
               os.replace(tmp, dest)
               return "ok"
 
+
           def main():
               if len(sys.argv) < 2:
-                  print(__doc__); return
+                  print(__doc__)
+                  return
               if sys.argv[1] == "list":
                   for e in api_list(""):
                       if e["type"] == "dir":
                           print(e["name"])
                   return
               genre = sys.argv[1]
-              print(f"ファイル一覧を取得中: {genre}")
+              print(f"ファイル一覧を取得中: {genre}", flush=True)
               try:
                   files = walk_tree(genre)
               except Exception as e:
@@ -195,21 +249,22 @@ jobs:
                       files.append(p)
                       if len(files) % 50 == 0:
                           print(f"  一覧取得中... {len(files)} 件", flush=True)
-              print(f"{len(files)} 個のファイル")
+              print(f"{len(files)} 個のファイル", flush=True)
               failed = 0
               for i, p in enumerate(files, 1):
                   try:
                       s = download(p)
                   except Exception as e:
-                      print(f"[{i}/{len(files)}] 失敗: {p} ({e})")
+                      print(f"[{i}/{len(files)}] 失敗: {p} ({e})", flush=True)
                       failed += 1
                       continue
-                  print(f"[{i}/{len(files)}] {s}: {p}")
-                  time.sleep(0.2)  # サーバーに優しく
+                  print(f"[{i}/{len(files)}] {s}: {p}", flush=True)
+                  time.sleep(0.2)
               print("完了。失敗があれば、同じコマンドを再実行してください。")
               if failed:
                   print(f"失敗: {failed} 件")
                   sys.exit(1)
+
 
           main()
           PYEOF
