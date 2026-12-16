@@ -45,7 +45,7 @@ GitHub の制限(1ファイル 2GiB まで)のため、大きいジャンルは 
 2. **7-Zip** などで `.zip`(拡張子が `.zip` のもの)を開いて展開する
 
 ## 曲ごとにダウンロードしたい場合
-1曲ずつの zip は [ESE-Songs-Individual](https://github.com/Lune1221/ESE-Songs-Individual) にあります。検索は https://lune1221.github.io/ からできます。
+1曲ずつの zip は [ESE-Songs-Individual](https://github.com/Lune1221/ESE-Songs-Individual) にあります。検索は https://lune1221.github.io/ese.html からできます。
 
 ## 自動更新
 - 毎日1回、ESE に変更がないかチェックします。
