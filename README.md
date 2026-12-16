@@ -1,134 +1,72 @@
-#!/usr/bin/env python3
-"""ESE のジャンルフォルダを1ファイルずつ取得する(標準ライブラリのみ / a-Shell 対応)
-使い方:
-  python3 ese_dl.py list                 # ジャンル一覧
-  python3 ese_dl.py "02 Anime"           # そのジャンルを ./ESE/02 Anime に保存
-途中で止まっても、再実行すれば取得済みファイルはスキップして続きから再開します。
-証明書が期限切れのときは、自動で検証をスキップして続行します(無効にするなら ESE_INSECURE=0)。
-"""
-import json, os, ssl, sys, time, urllib.parse, urllib.request
+# ESE-Songs
 
-BASE = os.environ.get("ESE_BASE", "https://ese.tjadataba.se")
-REPO = "ESE/ESE"
-BRANCH = "master"
-OUT = "ESE"
-HDR = {"User-Agent": "ese-genre-dl/1.0"}
-CTX = None
+[![Latest release](https://img.shields.io/github/release-date/Lune1221/ESE-Songs?label=last%20updated)](https://github.com/Lune1221/ESE-Songs/releases/tag/latest)
+[![Downloads](https://img.shields.io/github/downloads/Lune1221/ESE-Songs/total?label=downloads)](https://github.com/Lune1221/ESE-Songs/releases/tag/latest)
+[![Build](https://img.shields.io/github/actions/workflow/status/Lune1221/ESE-Songs/release-by-genre.yml?label=auto%20update)](https://github.com/Lune1221/ESE-Songs/actions/workflows/release-by-genre.yml)
+[![Source](https://img.shields.io/badge/source-ESE-orange)](https://ese.tjadataba.se/ESE/ESE)
 
+[ESE (Every Song Ever)](https://ese.tjadataba.se/ESE/ESE) の楽曲を、**ジャンルごとにまとめてダウンロード**できるようにするためのリポジトリです。
+楽曲データそのものはこのリポジトリには置かず、GitHub Actions が ESE から取得して zip にし、**Releases** に載せています。
 
-def get(url, retries=4):
-    global CTX
-    for i in range(retries):
-        try:
-            return urllib.request.urlopen(urllib.request.Request(url, headers=HDR), timeout=60, context=CTX)
-        except Exception as e:
-            reason = getattr(e, "reason", e)
-            if isinstance(reason, ssl.SSLCertVerificationError) and CTX is None and os.environ.get("ESE_INSECURE") != "0":
-                print("!! 証明書の検証に失敗したため、検証なしで続行します", flush=True)
-                CTX = ssl._create_unverified_context()
-                continue
-            if i == retries - 1:
-                raise
-            time.sleep(2 * (i + 1))
+## ダウンロード
 
+**👉 [Releases / latest](https://github.com/Lune1221/ESE-Songs/releases/tag/latest)**
 
-def api_list(path):
-    q = urllib.parse.quote(path)
-    url = f"{BASE}/api/v1/repos/{REPO}/contents/{q}?ref={BRANCH}"
-    return json.load(get(url))
+欲しいジャンルの `ESE_xx_....zip` をダウンロードしてください。
 
+[![01 Pop](https://img.shields.io/badge/01_Pop-download-blue?logo=github)](https://github.com/Lune1221/ESE-Songs/releases/tag/latest)
+[![02 Anime](https://img.shields.io/badge/02_Anime-download-blue?logo=github)](https://github.com/Lune1221/ESE-Songs/releases/tag/latest)
+[![03 Vocaloid](https://img.shields.io/badge/03_Vocaloid-download-blue?logo=github)](https://github.com/Lune1221/ESE-Songs/releases/tag/latest)
+[![04 Children and Folk](https://img.shields.io/badge/04_Children_and_Folk-download-blue?logo=github)](https://github.com/Lune1221/ESE-Songs/releases/tag/latest)
+[![05 Variety](https://img.shields.io/badge/05_Variety-download-blue?logo=github)](https://github.com/Lune1221/ESE-Songs/releases/tag/latest)
+[![06 Classical](https://img.shields.io/badge/06_Classical-download-blue?logo=github)](https://github.com/Lune1221/ESE-Songs/releases/tag/latest)
+[![07 Game Music](https://img.shields.io/badge/07_Game_Music-download-blue?logo=github)](https://github.com/Lune1221/ESE-Songs/releases/tag/latest)
+[![08 Live Festival Mode](https://img.shields.io/badge/08_Live_Festival_Mode-download-blue?logo=github)](https://github.com/Lune1221/ESE-Songs/releases/tag/latest)
+[![09 Namco Original](https://img.shields.io/badge/09_Namco_Original-download-blue?logo=github)](https://github.com/Lune1221/ESE-Songs/releases/tag/latest)
+[![10 Taiko Towers](https://img.shields.io/badge/10_Taiko_Towers-download-blue?logo=github)](https://github.com/Lune1221/ESE-Songs/releases/tag/latest)
 
-def walk(path):
-    """フォルダを1つずつ辿る(予備の方式。遅い)"""
-    for e in api_list(path):
-        if e["type"] == "dir":
-            yield from walk(e["path"])
-        elif e["type"] == "file":
-            yield e["path"]
+| ファイル名 | ジャンル |
+|---|---|
+| `ESE_01_Pop` | 01 Pop |
+| `ESE_02_Anime` | 02 Anime |
+| `ESE_03_Vocaloid` | 03 Vocaloid |
+| `ESE_04_Children_and_Folk` | 04 Children and Folk |
+| `ESE_05_Variety` | 05 Variety |
+| `ESE_06_Classical` | 06 Classical |
+| `ESE_07_Game_Music` | 07 Game Music |
+| `ESE_08_Live_Festival_Mode` | 08 Live Festival Mode |
+| `ESE_09_Namco_Original` | 09 Namco Original |
+| `ESE_10_Taiko_Towers` | 10 Taiko Towers |
 
+### 分割されている場合
+GitHub の制限(1ファイル 2GiB まで)のため、大きいジャンルは `.zip` `.z01` `.z02` … のように分割されます。
 
-def walk_tree(genre):
-    """git/trees API で一括取得。ページサイズに依存せず、最後まで取得する"""
-    sha = None
-    for e in api_list(""):
-        if e["type"] == "dir" and e["name"] == genre:
-            sha = e["sha"]
-    if not sha:
-        raise RuntimeError("ジャンルが見つかりません: " + genre)
-    files, seen, page = [], set(), 1
-    while True:
-        url = f"{BASE}/api/v1/repos/{REPO}/git/trees/{sha}?recursive=true&per_page=1000&page={page}"
-        d = json.load(get(url))
-        new = []
-        for t in d.get("tree") or []:
-            k = (t["path"], t["sha"])
-            if k not in seen:
-                seen.add(k)
-                new.append(t)
-        files += [genre + "/" + t["path"] for t in new if t["type"] == "blob"]
-        print(f"  一覧取得中... {len(files)} 件", flush=True)
-        total = d.get("total_count") or 0
-        if not new or (total and len(seen) >= total) or page > 5000:
-            break
-        page += 1
-    return files
+1. 同じジャンルのファイルを**すべて同じフォルダ**にダウンロードする
+2. **7-Zip** などで `.zip`(拡張子が `.zip` のもの)を開いて展開する
 
+## 曲ごとにダウンロードしたい場合
+1曲ずつの zip は [ESE-Songs-Individual](https://github.com/Lune1221/ESE-Songs-Individual) にあります。検索は https://lune1221.github.io/ からできます。
 
-def download(path):
-    dest = os.path.join(OUT, path)
-    url = f"{BASE}/{REPO}/media/branch/{BRANCH}/{urllib.parse.quote(path)}"
-    r = get(url)
-    size = int(r.headers.get("Content-Length") or -1)
-    if os.path.exists(dest) and size >= 0 and os.path.getsize(dest) == size:
-        r.close()
-        return "skip"
-    os.makedirs(os.path.dirname(dest), exist_ok=True)
-    tmp = dest + ".part"
-    with open(tmp, "wb") as f:
-        while True:
-            chunk = r.read(1 << 20)
-            if not chunk:
-                break
-            f.write(chunk)
-    os.replace(tmp, dest)
-    return "ok"
+## 自動更新
+- 毎日1回、ESE に変更がないかチェックします。
+- **変更があったジャンルの zip だけ**を作り直します(例: Namco Original に新曲が入ったら、そのジャンルだけ更新)。
+- Release 内の `state_*.json` は更新チェック用の記録(内容の指紋と曲数)です。ダウンロードは不要です。
 
+## iPad / スマホなど、分割 zip を扱えない場合
+`ese_dl.py` を使うと、ESE から直接ジャンルを取得できます(Python 3 のみ。iPad なら無料アプリ **a-Shell** で動きます)。
 
-def main():
-    if len(sys.argv) < 2:
-        print(__doc__)
-        return
-    if sys.argv[1] == "list":
-        for e in api_list(""):
-            if e["type"] == "dir":
-                print(e["name"])
-        return
-    genre = sys.argv[1]
-    print(f"ファイル一覧を取得中: {genre}", flush=True)
-    try:
-        files = walk_tree(genre)
-    except Exception as e:
-        print(f"一括取得に失敗({e})。フォルダを順に辿る方式に切り替えます", flush=True)
-        files = []
-        for p in walk(genre):
-            files.append(p)
-            if len(files) % 50 == 0:
-                print(f"  一覧取得中... {len(files)} 件", flush=True)
-    print(f"{len(files)} 個のファイル", flush=True)
-    failed = 0
-    for i, p in enumerate(files, 1):
-        try:
-            s = download(p)
-        except Exception as e:
-            print(f"[{i}/{len(files)}] 失敗: {p} ({e})", flush=True)
-            failed += 1
-            continue
-        print(f"[{i}/{len(files)}] {s}: {p}", flush=True)
-        time.sleep(0.2)
-    print("完了。失敗があれば、同じコマンドを再実行してください。")
-    if failed:
-        print(f"失敗: {failed} 件")
-        sys.exit(1)
+```
+python3 ese_dl.py list              # ジャンル一覧
+python3 ese_dl.py "09 Namco Original"
+```
 
+途中で止まっても、再実行すれば続きから再開します。
+ESE の証明書が期限切れのときは、自動で検証をスキップして続行します。
 
-main()
+## 手動で更新したいとき
+Actions タブ → **Build genre archives** → **Run workflow**
+- 「ジャンル」欄に名前(例: `09 Namco Original`)を入れると、そのジャンルを強制的に作り直します。
+- 「全ジャンルを強制的に作り直す」にチェックすると、全部作り直します。
+
+## 出典・注意
+楽曲・譜面の出典は [ESE (TJADB)](https://ese.tjadataba.se/ESE/ESE) です。権利は各権利者に帰属します。
